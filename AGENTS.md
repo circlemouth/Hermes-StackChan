@@ -12,6 +12,10 @@ Hermes-StackChan は、M5Stack CoreS3 / M5-stackchan を HermesAgent の物理�
 - `remote/`: ESP-NOW リモコン側コード。
 - `hermes-agent/`: HermesAgent 本体。基本的には外部プロジェクトとして扱い、今回の StackChan 連携作業では必要がない限り編集しません。
 
+## GUI
+
+- 不要なセカンダリラベルや説明を避ける。レイアウトに説明させる。
+
 ## 重要な作業方針
 
 1. **M5Stack 単体で AI を完結させようとしない。** STT、LLM、TTS、記憶、スキル実行は `ai-server/` と HermesAgent 側で行います。ファームウェアは物理 I/O と表示、ロボット制御を担当します。
