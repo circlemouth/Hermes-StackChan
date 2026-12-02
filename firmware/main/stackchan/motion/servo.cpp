@@ -97,6 +97,12 @@ bool Servo::isMoving()
     return _angle_anim.done() == false || is_moving_impl();
 }
 
+void Servo::stop_motion_at_angle(int angle)
+{
+    _angle_anim.teleport(uitk::clamp(angle, _angle_limit.x, _angle_limit.y));
+    _snap_to_target_on_rest = false;
+}
+
 void Servo::apply_default_spring_options()
 {
     auto& options          = _angle_anim.springOptions();

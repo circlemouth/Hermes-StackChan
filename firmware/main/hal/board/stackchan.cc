@@ -25,6 +25,51 @@
 
 #define XPOWERS_AXP2101_ICC_CHG_SET (0x62)
 
+namespace {
+
+struct LcdInitCommand {
+    uint8_t command;
+    uint8_t data[15];
+    uint8_t data_size;
+    uint16_t delay_ms;
+};
+
+constexpr LcdInitCommand kIli9342eInitCommands[] = {
+    {0xDD, {0x01}, 1, 0},
+    {0x3A, {0x55}, 1, 0},
+    {0x21, {}, 0, 0},
+    {0x36, {0x08}, 1, 0},
+    {0xD5, {0x00}, 1, 0},
+    {0xB1, {0x22}, 1, 0},
+    {0xC8, {0x38}, 1, 0},
+    {0xCB, {0x1C}, 1, 0},
+    {0xC9, {0x1A}, 1, 0},
+    {0xCA, {0x1A}, 1, 0},
+    {0xB7, {0x5A, 0x41, 0x11, 0x19}, 4, 0},
+    {0xE4, {0x04, 0x08, 0x11, 0x06, 0x12, 0x07, 0x3A, 0x76, 0x47, 0x07, 0x0F, 0x0A, 0x11, 0x19, 0x05}, 15, 0},
+    {0xE5, {0x02, 0x03, 0x07, 0x06, 0x12, 0x07, 0x36, 0x5F, 0x48, 0x06, 0x10, 0x0C, 0x16, 0x14, 0x09}, 15, 0},
+    {0x11, {}, 0, 120},
+    {0x29, {}, 0, 120},
+};
+
+esp_err_t ApplyIli9342eInit(esp_lcd_panel_io_handle_t panel_io)
+{
+    for (const auto& init_command : kIli9342eInitCommands) {
+        const void* data = init_command.data_size == 0 ? nullptr : init_command.data;
+        esp_err_t err    = esp_lcd_panel_io_tx_param(panel_io, init_command.command, data, init_command.data_size);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "ILI9342E command 0x%02X failed: %s", init_command.command, esp_err_to_name(err));
+            return err;
+        }
+        if (init_command.delay_ms != 0) {
+            vTaskDelay(pdMS_TO_TICKS(init_command.delay_ms));
+        }
+    }
+    return ESP_OK;
+}
+
+}  // namespace
+
 static constexpr gpio_num_t LCD_CS_PIN = GPIO_NUM_3;
 static constexpr gpio_num_t SD_CS_PIN  = GPIO_NUM_4;
 
@@ -210,6 +255,12 @@ public:
 
 class Ft6336 : public I2cDevice {
 public:
+    struct ControllerVersion {
+        uint8_t cipher  = 0;
+        uint8_t firm_id = 0;
+        uint8_t vendor  = 0;
+    };
+
     struct TouchPoint_t {
         int num = 0;
         int x   = -1;
@@ -218,14 +269,40 @@ public:
 
     Ft6336(i2c_master_bus_handle_t i2c_bus, uint8_t addr) : I2cDevice(i2c_bus, addr)
     {
-        uint8_t chip_id = ReadReg(0xA3);
-        ESP_LOGI(TAG, "Get chip ID: 0x%02X", chip_id);
         read_buffer_ = new uint8_t[6];
     }
 
     ~Ft6336()
     {
         delete[] read_buffer_;
+    }
+
+    // Called once at startup, before the touch timer can use this device.
+    bool ReadControllerVersion(ControllerVersion& version)
+    {
+        constexpr int kMaxAttempts = 5;
+        bool work_mode_set = false;
+        version = {};
+        for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+            // Use I2cDevice's bounded, guarded write. Once ACKed there is no
+            // need to rewrite work mode after a failed ID read.
+            if (!work_mode_set) {
+                const auto failures = failure_count();
+                WriteReg(0x00, 0x00);
+                work_mode_set = failure_count() == failures;
+            }
+            uint8_t info[6] = {};
+            if (work_mode_set && TryReadRegs(0xA3, info, sizeof(info)) == ESP_OK && info[0] != 0 && info[5] != 0) {
+                version.cipher  = info[0];
+                version.firm_id = info[3];
+                version.vendor  = info[5];
+                return true;
+            }
+            if (attempt + 1 < kMaxAttempts) {
+                vTaskDelay(pdMS_TO_TICKS(20));
+            }
+        }
+        return false;
     }
 
     bool UpdateTouchPoint()
@@ -419,11 +496,14 @@ private:
         hal_bridge::set_touch_point(touch_point.num, touch_point.x, touch_point.y);
     }
 
-    void InitializeFt6336TouchPad()
+    void InitializeFt6336()
     {
         ESP_LOGI(TAG, "Init FT6336");
         ft6336_ = new Ft6336(i2c_bus_, 0x38);
+    }
 
+    void StartTouchpadTimer()
+    {
         // 创建定时器，20ms 间隔
         esp_timer_create_args_t timer_args = {
             .callback =
@@ -484,13 +564,26 @@ private:
         panel_config.bits_per_pixel             = 16;
         ESP_ERROR_CHECK(esp_lcd_new_panel_ili9341(panel_io, &panel_config, &panel));
 
-        esp_lcd_panel_reset(panel);
+        ESP_ERROR_CHECK(esp_lcd_panel_reset(panel));
         aw9523_->ResetIli9342();
+        ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
 
-        esp_lcd_panel_init(panel);
-        esp_lcd_panel_invert_color(panel, true);
-        esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY);
-        esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+        // Identify the E panel via its paired touch controller, not by
+        // reading SPI (GPIO35 must remain LCD DC, not MISO).
+        Ft6336::ControllerVersion version;
+        if (!ft6336_->ReadControllerVersion(version)) {
+            ESP_LOGW(TAG, "FT6336 version unavailable; keeping ILI9342C initialization");
+        } else if (version.firm_id == 0x12 && version.vendor == 0x11) {
+            ESP_LOGI(TAG, "Apply ILI9342E panel initialization");
+            ESP_ERROR_CHECK(ApplyIli9342eInit(panel_io));
+        } else {
+            ESP_LOGI(TAG, "FT6336 %02X/%02X/%02X; keeping ILI9342C initialization", version.cipher,
+                     version.firm_id, version.vendor);
+        }
+
+        ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel, true));
+        ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY));
+        ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y));
 
         // display_ = new StackChanLcdDisplay(panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X,
         //                                    DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
@@ -551,10 +644,11 @@ public:
         InitializePowerSaveTimer();
         InitializeAw9523();
         I2cDetect();
+        InitializeFt6336();
         InitializeSpi();
         InitializeIli9342Display();
         InitializeCamera();
-        InitializeFt6336TouchPad();
+        StartTouchpadTimer();
         GetBacklight()->RestoreBrightness();
     }
 

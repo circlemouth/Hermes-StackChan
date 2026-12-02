@@ -207,28 +207,22 @@ private:
             return;
         }
 
-        const char* ssid     = data["ssid"];
-        const char* password = data["password"];
-
-        mclog::tagInfo(_tag, "get wifi config: {} / {}", ssid, password);
+        if (!data["ssid"].is<const char*>() || !data["password"].is<const char*>()) {
+            notify_state(2, "wifiConnectFailed");
+            return;
+        }
 
         // Notify state: connecting
         notify_state(0, "wifiConnecting");
         GetHAL().onAppConfigEvent.emit(AppConfigEvent::TryWifiConnect);
 
-        connect_wifi(ssid, password);
+        _wifi_station->AddAuth(data["ssid"].as<std::string>(), data["password"].as<std::string>());
     }
 
     void handle_handshake(std::string_view data)
     {
         auto token = secret_logic::generate_handshake_token(data);
         notify_state(4, token.c_str());
-    }
-
-    void connect_wifi(const char* ssid, const char* password)
-    {
-        // Save to NVS (compatible with Xiaozhi) and connect
-        _wifi_station->AddAuth(ssid, password);
     }
 
     void notify_state(int type, const char* state)

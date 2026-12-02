@@ -78,6 +78,7 @@ compare the reset sequence before investigating higher-level UI code.
 
 ## Verification
 
+- On both ILI9342C and ILI9342E lots, check the physical panel and touch after cold boot. The E-specific initialization is selected from the FT6336 firmware/vendor signature over I2C, not by probing the LCD or SD card on SPI. Unknown signatures keep the original panel path.
 - Cold boot without SD card.
 - Cold boot with SD card.
 - Warm reboot via reset button.

@@ -75,6 +75,26 @@ async function waitFor(check: () => boolean) {
     }
 }
 
+test('gateway completion status decides whether terminal text is a reply', async () => {
+    const transport = new ScriptedTransport()
+    const client = new RpcHermesClient(transport)
+    try {
+        for (const status of ['error', 'interrupted', 'complete', undefined]) {
+            transport.promptSent = deferred<Request>()
+            const turn = client.submitPrompt('hello')
+            const { params } = await within(transport.promptSent.promise)
+            const failed = status === 'error' || status === 'interrupted'
+            transport.connections[0].line(JSON.stringify({ jsonrpc: '2.0', method: 'event', params: {
+                type: 'message.complete', session_id: params.session_id,
+                payload: { status, text: failed ? 'private backend diagnostic' : 'hello back' },
+            } }))
+            if (failed) await assert.rejects(within(turn), { message: status === 'error' ? 'Hermes turn failed' : 'Hermes turn interrupted' })
+            else assert.equal(await within(turn), 'hello back')
+        }
+        assert.equal(transport.sessionCount, 1)
+    } finally { await client.dispose() }
+})
+
 // Exercise the actual RpcHermesClient, never copied source snippets.
 test('R23 transport startup and session creation are single-flight', async () => {
     const transport = new ScriptedTransport()

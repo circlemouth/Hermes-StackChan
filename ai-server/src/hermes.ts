@@ -462,8 +462,15 @@ export class RpcHermesClient {
                 queue.push({ type: 'delta', text })
                 notify()
             } else if (event.type === 'message.complete') {
+                const status = isRecord(event.payload) ? event.payload['status'] : undefined
+                if (status === 'error' || status === 'interrupted') {
+                    // Terminal text can be a provider diagnostic, not a spoken reply.
+                    failure = new Error(status === 'error' ? 'Hermes turn failed' : 'Hermes turn interrupted')
+                    queue.length = 0
+                } else {
+                    queue.push({ type: 'complete', text: text ?? undefined })
+                }
                 done = true
-                queue.push({ type: 'complete', text: text ?? undefined })
                 cleanup()
                 // Completion may race the prompt.submit response; stop that
                 // RPC's timer so it cannot later invalidate a successful turn.

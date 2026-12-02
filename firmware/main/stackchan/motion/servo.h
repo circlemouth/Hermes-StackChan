@@ -175,6 +175,7 @@ protected:
     bool _auto_torque_release_enabled = true;
     bool _auto_angle_sync_enabled     = true;
 
+    void stop_motion_at_angle(int angle);
     void apply_default_spring_options();
     void update_angle_anim_target(int angle);
     uitk::SpringOptions_t map_speed_to_spring_options(int speed);

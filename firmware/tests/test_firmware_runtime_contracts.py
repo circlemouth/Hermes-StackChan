@@ -1,5 +1,6 @@
 """Structural guards for critical production wiring; not a hardware/LVGL test."""
 from pathlib import Path
+import re
 import unittest
 
 FIRMWARE = Path(__file__).resolve().parents[1]
@@ -65,6 +66,43 @@ class FirmwareRuntimeContracts(unittest.TestCase):
         self.assertRegex(source("main/hal/board/stackchan_display.cc"), r"\.swap_bytes\s*=\s*1")
         self.assertNotIn("esp_lcd_panel_draw_bitmap", source("main/main.cpp"))
 
+    def test_ili9342e_requires_successful_ft6336_fingerprint_before_touch_poll(self):
+        board = source("main/hal/board/stackchan.cc")
+        ctor = body(board, "M5StackCoreS3Board()")
+        self.assertLess(ctor.index("InitializeFt6336()"), ctor.index("InitializeIli9342Display()"))
+        self.assertLess(ctor.index("InitializeIli9342Display()"), ctor.index("StartTouchpadTimer()"))
+        probe = body(board, "bool ReadControllerVersion(")
+        self.assertIn("WriteReg(0x00, 0x00)", probe)
+        self.assertNotIn("i2c_master_transmit", probe)
+        self.assertIn("attempt < kMaxAttempts", probe)
+        self.assertIn("work_mode_set && TryReadRegs(0xA3, info, sizeof(info)) == ESP_OK", probe)
+        self.assertIn("info[0] != 0 && info[5] != 0", probe)
+        self.assertRegex(probe, r'version\.firm_id\s*= info\[3\]')
+        self.assertRegex(probe, r'version\.vendor\s*= info\[5\]')
+        self.assertTrue(probe.strip().endswith("return false;"))
+
+        display = body(board, "void InitializeIli9342Display()")
+        dispatch = "else if (version.firm_id == 0x12 && version.vendor == 0x11)"
+        self.assertLess(display.index("esp_lcd_panel_init(panel)"), display.index("if (!ft6336_->ReadControllerVersion(version))"))
+        self.assertRegex(display, r'if \(!ft6336_->ReadControllerVersion\(version\)\)\s*\{[^{}]*\}\s*' + re.escape(dispatch))
+        self.assertIn("ESP_ERROR_CHECK(ApplyIli9342eInit(panel_io))", body(display, dispatch))
+        self.assertEqual(display.count("ApplyIli9342eInit("), 1)
+        self.assertLess(display.index("ApplyIli9342eInit("), display.index("esp_lcd_panel_invert_color"))
+
+    def test_ili9342e_vendor_commands_keep_delays_and_propagate_spi_errors(self):
+        board = source("main/hal/board/stackchan.cc")
+        table = body(board, "constexpr LcdInitCommand kIli9342eInitCommands[]")
+        entries = re.findall(r'\{(0x\w+), \{([^}]*)\}, (\d+), (\d+)\}', table)
+        self.assertEqual([cmd for cmd, *_ in entries],
+                         "0xDD 0x3A 0x21 0x36 0xD5 0xB1 0xC8 0xCB 0xC9 0xCA 0xB7 0xE4 0xE5 0x11 0x29".split())
+        for cmd, data, size, delay in entries:
+            self.assertEqual(len(re.findall(r'0x[\da-fA-F]+', data)), int(size), cmd)
+            self.assertEqual(int(delay), 120 if cmd in ("0x11", "0x29") else 0, cmd)
+        apply = body(board, "esp_err_t ApplyIli9342eInit(")
+        self.assertIn("esp_lcd_panel_io_tx_param(panel_io, init_command.command, data, init_command.data_size)", apply)
+        self.assertIn("return err;", body(apply, "if (err != ESP_OK)"))
+        self.assertIn("vTaskDelay(pdMS_TO_TICKS(init_command.delay_ms))", apply)
+
     def test_worker_is_bounded_and_ui_effects_are_deferred(self):
         mcp = source("xiaozhi-esp32/main/mcp_server.cc")
         self.assertIn("xQueueCreate(1", mcp)
@@ -109,6 +147,41 @@ class FirmwareRuntimeContracts(unittest.TestCase):
         self.assertIn("ScopeExit", jpeg)
         self.assertIn("output.failed", jpeg)
         self.assertIn("2 * 1024 * 1024", jpeg)
+
+    def test_ble_set_wifi_rejects_non_strings_before_connecting(self):
+        handler = body(source("main/hal/hal_ble.cpp"), "void handle_set_wifi(")
+        type_guard = 'if (!data["ssid"].is<const char*>() || !data["password"].is<const char*>())'
+        self.assertIn('notify_state(2, "wifiConnectFailed");', body(handler, type_guard))
+        self.assertIn("return;", body(handler, type_guard))
+        for action in ('notify_state(0', 'TryWifiConnect', 'AddAuth('):
+            self.assertLess(handler.index(type_guard), handler.index(action))
+        # Preserve JSON string lengths so embedded NULs reach station validation.
+        for field in ('ssid', 'password'):
+            self.assertIn(f'data["{field}"].as<std::string>()', handler)
+
+    def test_wifi_station_validates_before_copy_and_persists_only_after_acceptance(self):
+        add = body(source("main/hal/utils/wifi_connect/wifi_station.cc"), "void StackChanWifiStation::AddAuth(")
+        invalid = "if (ssid.empty()"
+        condition = add[add.index(invalid):add.index("{", add.index(invalid))]
+        for field in ('ssid', 'password'):
+            # Exact array capacity is allowed; the password may also be empty.
+            self.assertIn(f'{field}.size() > sizeof(wifi_config.sta.{field})', condition)
+            self.assertIn(f"{field}.find('\\0') != std::string::npos", condition)
+        self.assertNotIn('password.empty()', condition)
+        rejected = 'if (esp_wifi_set_config(WIFI_IF_STA, &wifi_config) != ESP_OK)'
+        for guard in (invalid, rejected):
+            self.assertIn('on_connect_failed_(ssid)', body(add, guard))
+            self.assertIn('return;', body(add, guard))
+        self.assertLess(add.index(invalid), add.index('memcpy('))
+        self.assertLess(add.index(rejected), add.index('AddSsid('))
+
+    def test_ble_wifi_logs_do_not_include_raw_config_or_password(self):
+        for path in ('main/hal/hal_ble.cpp', 'main/hal/utils/bleprph/gatt_svr.c',
+                     'main/hal/utils/wifi_connect/wifi_station.cc'):
+            # Inspect multiline log calls, not the legitimate use of these values next to them.
+            active = re.sub(r'//[^\n]*|/\*.*?\*/', '', source(path), flags=re.S)
+            for call in re.findall(r'\b(?:mclog::tag\w+|MODLOG_DFLT|ESP_LOG\w+)\s*\(.*?\)\s*;', active, re.S):
+                self.assertNotRegex(call, r'\b(?:json_data|stackchan_config_data|password)\b', path)
 
     def test_restart_required_and_unified_endpoint_contracts(self):
         self.assertIn("Save (Restart Required)", source("main/apps/app_setup/workers/ai_agent.cpp"))

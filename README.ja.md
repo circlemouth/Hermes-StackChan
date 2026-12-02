@@ -204,6 +204,8 @@ STACKCHAN_REPLY_PROMPT_PREFIX=音声会話です。短く自然に答えてく�
 
 ### 2. `ai-server` を設定する
 
+`dashboard_ws` と `stdio` では、`message.complete` の終了状態を確認してから本文を最終返答として扱います。失敗・中断時の診断文は読み上げません。終了状態を返さない旧版の Hermes も従来どおり使えます。
+
 `ai-server/.env` を作成します。
 
 ```env

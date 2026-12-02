@@ -21,17 +21,23 @@ StackChanWifiStation::~StackChanWifiStation()
 
 void StackChanWifiStation::AddAuth(const std::string& ssid, const std::string& password)
 {
-    // Save to NVS via SsidManager for compatibility
-    SsidManager::GetInstance().AddSsid(ssid, password);
-
-    ssid_ = ssid;
-    wifi_config_t wifi_config;
-    bzero(&wifi_config, sizeof(wifi_config));
+    wifi_config_t wifi_config{};
+    if (ssid.empty() || ssid.size() > sizeof(wifi_config.sta.ssid) || password.size() > sizeof(wifi_config.sta.password) ||
+        ssid.find('\0') != std::string::npos || password.find('\0') != std::string::npos) {
+        if (on_connect_failed_) on_connect_failed_(ssid);
+        return;
+    }
+    wifi_config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    wifi_config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
     memcpy(wifi_config.sta.ssid, ssid.c_str(), ssid.length());
     memcpy(wifi_config.sta.password, password.c_str(), password.length());
 
-    ESP_LOGI(TAG, "Setting WiFi configuration SSID: %s", ssid.c_str());
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+    if (esp_wifi_set_config(WIFI_IF_STA, &wifi_config) != ESP_OK) {
+        if (on_connect_failed_) on_connect_failed_(ssid);
+        return;
+    }
+    SsidManager::GetInstance().AddSsid(ssid, password);
+    ssid_ = ssid;
 
     if (on_connect_) {
         on_connect_(ssid_);
@@ -187,7 +193,8 @@ void StackChanWifiStation::IpEventHandler(void* arg, esp_event_base_t event_base
     // Update SSID in case we connected from NVS auto-connect
     wifi_config_t conf;
     if (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK) {
-        this_->ssid_ = (char*)conf.sta.ssid;
+        const auto* ssid = reinterpret_cast<const char*>(conf.sta.ssid);
+        this_->ssid_.assign(ssid, strnlen(ssid, sizeof(conf.sta.ssid)));
     }
 
     if (this_->on_connected_) {

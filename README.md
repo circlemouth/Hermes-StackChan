@@ -199,6 +199,8 @@ The default TTS remains `sanoTTS-jp`. With `Use Hermes TTS` selected in `childre
 
 ### 2. Configure `ai-server`
 
+In `dashboard_ws` and `stdio` modes, StackChan checks the outcome of `message.complete` before using its text as the final reply. Failed or interrupted turns do not send their terminal diagnostics to TTS. Older gateways that omit the status still work.
+
 Create `ai-server/.env`:
 
 ```env

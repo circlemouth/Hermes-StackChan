@@ -6,6 +6,7 @@
 #include "hal.h"
 #include "drivers/FTServo_Arduino/src/SCSCL.h"
 #include <stackchan/stackchan.h>
+#include <stackchan/motion/pitch_stall_guard.h>
 #include <smooth_ui_toolkit.hpp>
 #include <mooncake_log.h>
 #include <settings.h>
@@ -24,6 +25,7 @@ struct ServoConfig_t {
     std::string settingNs;
     std::string settingZeroPositionKey;
     bool enablePwmMode = false;
+    bool protectPitch = false;
 };
 
 class NullServo : public Servo {
@@ -63,13 +65,13 @@ public:
     static inline const std::string _tag = "ScsServo";
 
     ScsServo(const ServoConfig_t& config, bool readback_available = true)
-        : _config(config), _readback_available(readback_available)
+        : _config(config), _stall(config.rawPosLimit.x, config.rawPosLimit.y), _readback_available(readback_available)
     {
     }
 
     void init() override
     {
-        set_angle_limit(_config.angleLimit);
+        reset_runtime_limits();
         if (!_readback_available) {
             mclog::tagWarn(
                 _tag,
@@ -121,9 +123,10 @@ public:
         }
 
         int mapped_angle = _zero_pos + angle * 16 / 5 / 10;  // 一步对应 0.3125度, 0.3125 = 5/16
-        mapped_angle     = uitk::clamp(mapped_angle, _config.rawPosLimit.x, _config.rawPosLimit.y);
-
-        // mclog::tagInfo(_tag, "id: {} mapped angle: {}", _id, mapped_angle);
+        mapped_angle = _stall.clampTarget(mapped_angle);
+        if (_config.protectPitch && _readback_available && _stall.sampleDue(GetHAL().millis())) {
+            mapped_angle = check_pitch_stall(mapped_angle);
+        }
 
         if (!check_mode(Mode::Position)) {
             return;
@@ -202,6 +205,7 @@ public:
             return;
         }
 
+        if (!enabled) _stall.clearEvidence();
         Servo::setTorqueEnabled(enabled);
         const int ret = _scs_bus.EnableTorque(_config.id, enabled ? 1 : 0);
         _torque_enabled_cache = enabled;
@@ -251,6 +255,7 @@ public:
         }
 
         _zero_pos = current_pos;
+        reset_runtime_limits();
 
         Settings settings(_config.settingNs, true);
         settings.SetInt(_config.settingZeroPositionKey, _zero_pos);
@@ -261,6 +266,7 @@ public:
     void resetZeroCalibration() override
     {
         _zero_pos = _config.defaultZeroPos;
+        reset_runtime_limits();
 
         Settings settings(_config.settingNs, true);
         settings.SetInt(_config.settingZeroPositionKey, _zero_pos);
@@ -305,6 +311,7 @@ private:
     enum class Mode { Position = 0, PWM = 1 };
 
     ServoConfig_t _config;
+    PitchStallGuard _stall;
     int _zero_pos      = 0;
     Mode _current_mode = Mode::Position;
     bool _available    = true;
@@ -320,6 +327,32 @@ private:
     int raw_pos_to_angle(int raw_pos) const
     {
         return (raw_pos - _zero_pos) * 5 * 10 / 16;
+    }
+
+    void reset_runtime_limits()
+    {
+        _stall = PitchStallGuard(_config.rawPosLimit.x, _config.rawPosLimit.y);
+        set_angle_limit(_config.angleLimit);
+    }
+
+    int check_pitch_stall(int target)
+    {
+        if (_scs_bus.FeedBack(_config.id) < 0) {
+            _stall.clearEvidence();
+            return target;
+        }
+        const int pos = _scs_bus.ReadPos(-1);
+        if (!_stall.observe(target, pos, _scs_bus.ReadCurrent(-1), _scs_bus.ReadLoad(-1))) {
+            return target;
+        }
+        auto limits = getAngleLimit();
+        const int angle = uitk::clamp(raw_pos_to_angle(pos), limits.x, limits.y);
+        if (target > pos) limits.y = angle;
+        else limits.x = angle;
+        set_angle_limit(limits);
+        stop_motion_at_angle(angle);
+        mclog::tagWarn(_tag, "id: {} pitch stall at raw {}, angle limits [{}, {}]", _config.id, pos, limits.x, limits.y);
+        return pos; // Hold through the same mode/torque/ACK path as any position command.
     }
 
     bool restore_position_mode()
@@ -453,6 +486,7 @@ void Hal::servo_init()
 
     ServoConfig_t pitch_servo_config;
     pitch_servo_config.id                     = 2;
+    pitch_servo_config.protectPitch           = true;
     pitch_servo_config.defaultZeroPos         = 620;
     pitch_servo_config.angleLimit             = Vector2i(30, 870);
     pitch_servo_config.rawPosLimit            = Vector2i(0, 1000);
