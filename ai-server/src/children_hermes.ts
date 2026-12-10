@@ -204,7 +204,7 @@ export class ChildrenHttpHermesClient {
         let result = ''
         for await (const event of this.streamPrompt(prompt, options)) {
             if (event.type === 'delta') result += event.text
-            else if (event.text !== undefined) result = event.text
+            else if (event.type === 'complete' && event.text !== undefined) result = event.text
         }
         return result
     }

@@ -1,7 +1,8 @@
 import { randomUUID } from 'crypto'
 import type WebSocket from 'ws'
 import { createInputOpusDecoder, decodeOpusFrames, encodeWavToOpusFrames, extractOpusPayload, pcmToWav, wrapOpusPayload, INPUT_SAMPLE_RATE, INPUT_FRAME_DURATION_MS, OUTPUT_SAMPLE_RATE, OUTPUT_FRAME_DURATION_MS, type InputOpusDecoder } from './audio.js'
-import { HermesClient, type HermesPromptStreamEvent, type HermesTurnOptions } from './hermes.js'
+import { extractVerifiedFirmwareImage } from './firmware_image.js'
+import { HermesClient, type HermesImageAttachment, type HermesPromptStreamEvent, type HermesTurnOptions } from './hermes.js'
 import { transcribeWithHermes, synthesizeWithHermes } from './hermes_audio.js'
 import { synthesizeWithSanoTts } from './sanotts_audio.js'
 import { readSpeakerVolumeAck, readSpeakerVolumeAckRecord } from './speaker_volume_ack.js'
@@ -277,10 +278,71 @@ function readFastAckTexts(): string[] {
     return [...new Set(values)].slice(0, 16)
 }
 
-function stackChanVoicePrompt(prompt: string): string {
+const DEFAULT_CAMERA_GUIDANCE_NO_ATTACHMENT =
+    '目の前の確認が必要なときはStackChanカメラツール（mcp__stackchan_robot__stackchan_take_photo / stackchan_take_photo）で撮影し、MEDIA:テキストのみ返った場合はMEDIA:プレフィックスを除いたパスをvision_analyzeに渡して確認してください。'
+const DEFAULT_CAMERA_GUIDANCE_WITH_ATTACHMENT =
+    '添付されたStackChanカメラ画像を直接確認して自然に答えてください。このターンでの追加撮影は不要です。'
+const CAMERA_CAPTURE_FAILED_NOTE =
+    'カメラ撮影を試みましたが画像を取得できませんでした。見えていない前提で答えてください。'
+
+const NEGATIVE_CAMERA_PATTERNS: RegExp[] = [
+    /カメラ.{0,6}(使わないで|使うな|なしで|無しで|不要|いらない|やめて|止めて|オフ|off)/i,
+    /(見ないで|みないで|撮らないで|とらないで|撮影しないで|写真.{0,3}撮らないで)/i,
+    /\b(don'?t|do not)\s+(look|use\s+(the\s+)?camera|take\s+a?\s*(photo|picture))\b/i,
+    /\b(no\s+camera|without\s+(the\s+)?camera)\b/i,
+]
+
+const EXPLICIT_CAMERA_PATTERNS: RegExp[] = [
+    /(これ何|これなに|なにこれ|何これ|これって(何|なに))/,
+    /(これ見て|これをみて|これを見て|見てみて|みてみて|目の前(を)?(見て|みて)|手元(を)?(見て|みて))/,
+    /(カメラ(で|を)(見て|みて|撮って|とって|使って|つかって|映して|うつして))/,
+    /(写真(を)?(撮って|とって)|撮影して)/,
+    /(今見えて(る|いる)|映って(る|いる)(もの|の))/,
+    /(これ(を)?読んで|これ(を)?よんで)/,
+    /\b(what\s+is\s+this|what'?s\s+this|what\s+am\s+i\s+holding|look\s+at\s+this|take\s+a\s+(photo|picture)|use\s+the\s+camera|can\s+you\s+see\s+this)\b/i,
+]
+
+export function shouldAutoCaptureCameraForPrompt(text: string): boolean {
+    const normalized = text.normalize('NFKC').trim()
+    if (!normalized) return false
+    for (const pattern of NEGATIVE_CAMERA_PATTERNS) {
+        if (pattern.test(normalized)) return false
+    }
+    for (const pattern of EXPLICIT_CAMERA_PATTERNS) {
+        if (pattern.test(normalized)) return true
+    }
+    return false
+}
+
+function resolveCameraGuidance(options: {
+    supportsAttachments: boolean
+    hasAttachment: boolean
+}): string {
+    const configured = process.env.STACKCHAN_CAMERA_GUIDANCE
+    if (configured !== undefined) {
+        const trimmed = configured.trim()
+        if (!trimmed) return ''
+        return options.hasAttachment ? DEFAULT_CAMERA_GUIDANCE_WITH_ATTACHMENT : trimmed
+    }
+    if (!options.supportsAttachments && !options.hasAttachment) return ''
+    return options.hasAttachment ? DEFAULT_CAMERA_GUIDANCE_WITH_ATTACHMENT : DEFAULT_CAMERA_GUIDANCE_NO_ATTACHMENT
+}
+
+function stackChanVoicePrompt(
+    prompt: string,
+    options: { supportsAttachments?: boolean; hasAttachment?: boolean; captureFailed?: boolean } = {},
+): string {
+    const parts: string[] = []
     const prefix = process.env.STACKCHAN_REPLY_PROMPT_PREFIX?.trim()
-    if (!prefix) return prompt
-    return `${prefix}\nユーザー: ${prompt}`
+    if (prefix) parts.push(prefix)
+    const cameraGuidance = resolveCameraGuidance({
+        supportsAttachments: options.supportsAttachments === true,
+        hasAttachment: options.hasAttachment === true,
+    })
+    if (cameraGuidance) parts.push(cameraGuidance)
+    if (options.captureFailed) parts.push(CAMERA_CAPTURE_FAILED_NOTE)
+    if (parts.length === 0) return prompt
+    return `${parts.join('\n')}\nユーザー: ${prompt}`
 }
 
 function normalizedShortTranscript(text: string): string {
@@ -337,6 +399,7 @@ type PendingMcpRequest = {
 type HermesSessionClient = {
     submitPrompt(prompt: string, options?: HermesTurnOptions): Promise<string>
     streamPrompt?(prompt: string, options?: HermesTurnOptions): AsyncIterable<HermesPromptStreamEvent>
+    supportsAttachments?(): boolean
     interrupt(): Promise<void>
     dispose(): Promise<void>
 }
@@ -424,6 +487,7 @@ export class Session {
     private readonly autoLedConfig: AutoLedConfig
     private readonly localTtsOutputConfig: LocalTtsOutputConfig
     private readonly pendingMcp = new Map<number, PendingMcpRequest>()
+    private mediaToolChain: Promise<void> = Promise.resolve()
     private nextMcpId = 1
     private silenceTimer?: ReturnType<typeof setTimeout>
     private maxDurationTimer?: ReturnType<typeof setTimeout>
@@ -1066,10 +1130,74 @@ export class Session {
         await this.trySpeakFastAck(turn)
         if (!this.isProcessingTurnActive(turn)) return
 
+        const visionCapture = await this.tryAutoCaptureVisionAttachment(text, turn)
+        if (visionCapture.cancelled || !this.isProcessingTurnActive(turn)) return
+
         // 2. Hermes LLM turn -> 3. selected TTS -> Opus -> device
-        await this.speakHermesReply(text, 'llm', 'tts', turn)
+        await this.speakHermesReply(text, 'llm', 'tts', turn, {
+            attachments: visionCapture.attachments,
+            captureFailed: visionCapture.captureFailed,
+        })
         if (this.isProcessingTurnActive(turn)) this.setAutoLedState('idle')
         console.log(`[timing] done session:${this.sessionId}:process elapsed=${elapsedMs(processStartMs)}`)
+    }
+
+    private async tryAutoCaptureVisionAttachment(
+        text: string,
+        turn: AbortController,
+    ): Promise<{ attachments?: HermesImageAttachment[]; captureFailed: boolean; cancelled: boolean }> {
+        if (!readEnvBool('STACKCHAN_AUTO_VISION_CAPTURE', true)) {
+            return { captureFailed: false, cancelled: false }
+        }
+        if (this.hermes.supportsAttachments?.() !== true) {
+            return { captureFailed: false, cancelled: false }
+        }
+        if (!shouldAutoCaptureCameraForPrompt(text)) {
+            return { captureFailed: false, cancelled: false }
+        }
+        if (!this.isProcessingTurnActive(turn)) {
+            return { captureFailed: false, cancelled: true }
+        }
+
+        const quality = readEnvInt('STACKCHAN_AUTO_VISION_QUALITY', 75, 1, 100)
+        try {
+            const result = await this.callRobotToolInternal(
+                'self.camera.capture_photo',
+                { quality },
+                {
+                    automatic: true,
+                    waitForResponse: true,
+                    signal: turn.signal,
+                    deadline: this.turnDeadlines.get(turn),
+                },
+            )
+            if (!this.isProcessingTurnActive(turn) || turn.signal.aborted) {
+                return { captureFailed: false, cancelled: true }
+            }
+            const verified = extractVerifiedFirmwareImage(result)
+            if (!verified) {
+                console.warn(`[session ${this.sessionId}] auto camera capture returned no valid image`)
+                return { captureFailed: true, cancelled: false }
+            }
+            const ext = verified.mimeType === 'image/png' ? 'png'
+                : verified.mimeType === 'image/webp' ? 'webp'
+                    : verified.mimeType === 'image/gif' ? 'gif' : 'jpg'
+            return {
+                attachments: [{
+                    data: verified.data,
+                    mimeType: verified.mimeType,
+                    filename: `stackchan-camera.${ext}`,
+                }],
+                captureFailed: false,
+                cancelled: false,
+            }
+        } catch (error) {
+            if (turn.signal.aborted || !this.isProcessingTurnActive(turn)) {
+                return { captureFailed: false, cancelled: true }
+            }
+            console.warn(`[session ${this.sessionId}] auto camera capture failed: ${error instanceof Error ? error.message : String(error)}`)
+            return { captureFailed: true, cancelled: false }
+        }
     }
 
     private resumeListeningAfterIgnoredInput(source: string): void {
@@ -1178,24 +1306,44 @@ export class Session {
         }
     }
 
-    private async speakHermesReply(prompt: string, llmLabel: string, ttsLabel: string, turn: AbortController): Promise<string> {
+    private async speakHermesReply(
+        prompt: string,
+        llmLabel: string,
+        ttsLabel: string,
+        turn: AbortController,
+        visionOptions: { attachments?: HermesImageAttachment[]; captureFailed?: boolean } = {},
+    ): Promise<string> {
         await this.hermesRetirement
         if (!this.isProcessingTurnActive(turn)) return ''
-        const hermesPrompt = stackChanVoicePrompt(prompt)
+        const hasAttachment = Boolean(visionOptions.attachments && visionOptions.attachments.length > 0)
+        const hermesPrompt = stackChanVoicePrompt(prompt, {
+            supportsAttachments: this.hermes.supportsAttachments?.() === true,
+            hasAttachment,
+            captureFailed: visionOptions.captureFailed === true,
+        })
         if (this.hermes.streamPrompt && readEnvBool('STACKCHAN_STREAM_LLM_TTS', true)) {
-            return await this.speakHermesReplyStreaming(hermesPrompt, llmLabel, ttsLabel, turn)
+            return await this.speakHermesReplyStreaming(hermesPrompt, llmLabel, ttsLabel, turn, visionOptions.attachments)
         }
-        return await this.speakHermesReplyBuffered(hermesPrompt, llmLabel, ttsLabel, turn)
+        return await this.speakHermesReplyBuffered(hermesPrompt, llmLabel, ttsLabel, turn, visionOptions.attachments)
     }
 
-    private async speakHermesReplyBuffered(prompt: string, llmLabel: string, ttsLabel: string, turn: AbortController): Promise<string> {
+    private async speakHermesReplyBuffered(
+        prompt: string,
+        llmLabel: string,
+        ttsLabel: string,
+        turn: AbortController,
+        attachments?: HermesImageAttachment[],
+    ): Promise<string> {
         const stopKeepalive = this.startProcessingKeepalive(turn)
         this.sendJson({ type: 'llm', emotion: 'doubtful' })
         let reply: string
         try {
+            const turnOpts: HermesTurnOptions = attachments && attachments.length > 0
+                ? { ...this.turnOptions(turn), attachments }
+                : this.turnOptions(turn)
             reply = await withTiming(
                 `session:${this.sessionId}:${llmLabel}`,
-                () => this.hermes.submitPrompt(prompt, this.turnOptions(turn)),
+                () => this.hermes.submitPrompt(prompt, turnOpts),
                 { textLength: prompt.length },
             )
         } finally {
@@ -1211,51 +1359,127 @@ export class Session {
         return reply
     }
 
-    private async speakHermesReplyStreaming(prompt: string, llmLabel: string, ttsLabel: string, turn: AbortController): Promise<string> {
+    private async speakHermesReplyStreaming(
+        prompt: string,
+        llmLabel: string,
+        ttsLabel: string,
+        turn: AbortController,
+        attachments?: HermesImageAttachment[],
+    ): Promise<string> {
         const streamPrompt = this.hermes.streamPrompt
-        if (!streamPrompt) return await this.speakHermesReplyBuffered(prompt, llmLabel, ttsLabel, turn)
+        if (!streamPrompt) return await this.speakHermesReplyBuffered(prompt, llmLabel, ttsLabel, turn, attachments)
 
         const stopKeepalive = this.startProcessingKeepalive(turn)
         this.sendJson({ type: 'llm', emotion: 'doubtful' })
 
         const llmStartMs = nowMs()
         let reply = ''
-        let spokenSegments = 0
+        let currentSegmentText = ''
+        let currentSegmentSpoken = 0
+        let totalSpokenSegments = 0
+        let activeEventSegment: number | undefined
+        let sawSegmentBoundary = false
+        let lastSpokenText = ''
         let playback: TtsPlayback | undefined
         let streamCompleted = false
 
+        const speakSegmentChecked = async (segmentText: string, labelSuffix: string): Promise<boolean> => {
+            if (!segmentText || !this.isProcessingTurnActive(turn)) return false
+            playback ??= this.startTtsPlayback(ttsLabel, turn)
+            await this.speakSegmentInPlayback(
+                playback,
+                segmentText,
+                `${ttsLabel}.${labelSuffix}`,
+                totalSpokenSegments,
+            )
+            totalSpokenSegments += 1
+            lastSpokenText = segmentText
+            return !playback.interrupted && this.isProcessingTurnActive(turn)
+        }
+
+        const flushCurrentSegmentBoundary = async (): Promise<void> => {
+            if (currentSegmentText.trim()) {
+                const segs = splitStackChanSpeechText(currentSegmentText, this.speechSegmentationConfig)
+                while (currentSegmentSpoken < segs.length && this.isProcessingTurnActive(turn)) {
+                    const ok = await speakSegmentChecked(segs[currentSegmentSpoken], `stream.segment${totalSpokenSegments}`)
+                    currentSegmentSpoken += 1
+                    if (!ok) break
+                }
+            }
+            currentSegmentText = ''
+            currentSegmentSpoken = 0
+            sawSegmentBoundary = true
+        }
+
+        const turnOpts: HermesTurnOptions = attachments && attachments.length > 0
+            ? { ...this.turnOptions(turn), attachments }
+            : this.turnOptions(turn)
+
         try {
-            for await (const event of streamPrompt.call(this.hermes, prompt, this.turnOptions(turn))) {
+            for await (const event of streamPrompt.call(this.hermes, prompt, turnOpts)) {
+                if (!this.isProcessingTurnActive(turn)) break
+
+                if (event.type === 'tool') {
+                    if (event.phase === 'start') {
+                        this.sendJson({ type: 'llm', emotion: 'doubtful' })
+                        await flushCurrentSegmentBoundary()
+                    }
+                    if (playback?.interrupted || !this.isProcessingTurnActive(turn)) break
+                    continue
+                }
+
+                if (event.type === 'interim') {
+                    if (event.text && !currentSegmentText) {
+                        currentSegmentText = event.text
+                    }
+                    await flushCurrentSegmentBoundary()
+                    if (playback?.interrupted || !this.isProcessingTurnActive(turn)) break
+                    continue
+                }
+
                 if (event.type === 'delta') {
-                    reply += event.text
-                } else if (event.type === 'complete' && event.text) {
-                    reply = event.text
+                    if (event.segment !== undefined && activeEventSegment !== undefined && event.segment !== activeEventSegment) {
+                        await flushCurrentSegmentBoundary()
+                        if (playback?.interrupted || !this.isProcessingTurnActive(turn)) break
+                    }
+                    if (event.segment !== undefined) activeEventSegment = event.segment
+                    currentSegmentText += event.text
+                    reply = currentSegmentText
+                } else if (event.type === 'complete') {
+                    if (event.text !== undefined) {
+                        reply = event.text
+                    } else if (!reply && currentSegmentText) {
+                        reply = currentSegmentText
+                    }
+                    break
                 }
 
                 if (!this.isProcessingTurnActive(turn)) break
-                const stableSegments = stableSpeechSegmentsFromPartialReply(reply, this.speechSegmentationConfig)
-                while (spokenSegments < stableSegments.length && this.isProcessingTurnActive(turn)) {
-                    playback ??= this.startTtsPlayback(ttsLabel, turn)
-                    await this.speakSegmentInPlayback(
-                        playback,
-                        stableSegments[spokenSegments],
-                        `${ttsLabel}.stream.segment${spokenSegments}`,
-                        spokenSegments,
+                const stableSegments = stableSpeechSegmentsFromPartialReply(currentSegmentText, this.speechSegmentationConfig)
+                while (currentSegmentSpoken < stableSegments.length && this.isProcessingTurnActive(turn)) {
+                    const ok = await speakSegmentChecked(
+                        stableSegments[currentSegmentSpoken],
+                        `stream.segment${totalSpokenSegments}`,
                     )
-                    spokenSegments += 1
-                    if (playback.interrupted) break
+                    currentSegmentSpoken += 1
+                    if (!ok) break
                 }
                 if (playback?.interrupted || !this.isProcessingTurnActive(turn)) break
                 if (
                     STOP_LLM_AFTER_MAX_SPOKEN_SEGMENTS &&
-                    spokenSegments >= this.speechSegmentationConfig.maxSegments
+                    totalSpokenSegments >= this.speechSegmentationConfig.maxSegments
                 ) {
-                    console.log(`[session ${this.sessionId}] stopping LLM stream after spoken segment limit (${spokenSegments})`)
+                    console.log(`[session ${this.sessionId}] stopping LLM stream after spoken segment limit (${totalSpokenSegments})`)
                     void this.interruptHermes()
                     break
                 }
             }
             streamCompleted = true
+        } catch (error) {
+            if (playback) {
+                this.cancelTtsPlayback()
+            }
+            throw error
         } finally {
             stopKeepalive()
             if (playback && (!streamCompleted || !this.isProcessingTurnActive(turn))) {
@@ -1276,8 +1500,20 @@ export class Session {
         }
 
         try {
-            const remainingSegments = finalSegments.slice(spokenSegments)
-            await this.speakSegmentsInPlayback(playback, remainingSegments, ttsLabel, spokenSegments)
+            let remainingSegments: string[]
+            if (sawSegmentBoundary) {
+                if (!currentSegmentText.trim()) {
+                    // Complete arrived after a tool/interim boundary with no new deltas; avoid repeating identical last spoken segment.
+                    remainingSegments = finalSegments.length === 1 && finalSegments[0] === lastSpokenText
+                        ? []
+                        : finalSegments
+                } else {
+                    remainingSegments = finalSegments.slice(currentSegmentSpoken)
+                }
+            } else {
+                remainingSegments = finalSegments.slice(currentSegmentSpoken)
+            }
+            await this.speakSegmentsInPlayback(playback, remainingSegments, ttsLabel, totalSpokenSegments)
         } finally {
             await this.finishTtsPlayback(playback)
         }
@@ -1812,36 +2048,112 @@ export class Session {
         return await this.callRobotToolInternal(name, args, { automatic: false, waitForResponse: true })
     }
 
+    private isMediaRobotTool(name: string): boolean {
+        return name === 'self.camera.capture_photo'
+            || name === 'self.screen.capture_screenshot'
+            || name === 'self.screen.preview_image_url'
+    }
+
+    private resolveRobotToolTimeoutMs(name: string, options: { timeoutMs?: number; deadline?: number }): number {
+        const defaultTimeout = this.isMediaRobotTool(name)
+            ? readEnvInt('STACKCHAN_MEDIA_MCP_TIMEOUT_MS', 15_000, 1000, 60_000)
+            : readEnvInt('STACKCHAN_MCP_TIMEOUT_MS', MCP_REQUEST_TIMEOUT_MS, 1000, 60_000)
+        const base = options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+            ? Math.floor(options.timeoutMs)
+            : defaultTimeout
+        if (options.deadline !== undefined && Number.isFinite(options.deadline)) {
+            return Math.min(base, Math.max(1, options.deadline - Date.now()))
+        }
+        return base
+    }
+
     private async callRobotToolInternal(
         name: string,
         args: Record<string, unknown>,
-        options: { automatic: boolean; waitForResponse: boolean },
+        options: {
+            automatic?: boolean
+            waitForResponse?: boolean
+            timeoutMs?: number
+            signal?: AbortSignal
+            deadline?: number
+        },
     ): Promise<unknown> {
-        if (name === 'self.robot.set_led_color' && !options.automatic) {
-            this.manualLedHoldUntil = Date.now() + this.autoLedConfig.manualHoldMs
+        const automatic = options.automatic === true
+        const waitForResponse = options.waitForResponse !== false
+
+        const runCall = async (): Promise<unknown> => {
+            if (options.signal?.aborted) {
+                throw new Error(`StackChan robot tool cancelled: ${name}`)
+            }
+            if (options.deadline !== undefined && Date.now() >= options.deadline) {
+                throw new Error(`StackChan robot tool timed out: ${name}`)
+            }
+            if (name === 'self.robot.set_led_color' && !automatic) {
+                this.manualLedHoldUntil = Date.now() + this.autoLedConfig.manualHoldMs
+            }
+
+            const id = this.nextMcpId++
+            const payload = {
+                jsonrpc: '2.0',
+                id,
+                method: 'tools/call',
+                params: { name, arguments: args },
+            }
+
+            if (!waitForResponse) {
+                this.sendJson({ type: 'mcp', session_id: this.sessionId, payload })
+                return undefined
+            }
+
+            const timeoutMs = this.resolveRobotToolTimeoutMs(name, options)
+            return await new Promise<unknown>((resolve, reject) => {
+                const cleanup = () => {
+                    clearTimeout(timer)
+                    options.signal?.removeEventListener('abort', onAbort)
+                }
+                const onAbort = () => {
+                    cleanup()
+                    this.pendingMcp.delete(id)
+                    reject(new Error(`StackChan robot tool cancelled: ${name}`))
+                }
+                const timer = setTimeout(() => {
+                    cleanup()
+                    this.pendingMcp.delete(id)
+                    reject(new Error(`StackChan robot tool timed out: ${name}`))
+                }, timeoutMs)
+
+                this.pendingMcp.set(id, {
+                    resolve: (value) => { cleanup(); resolve(value) },
+                    reject: (reason) => { cleanup(); reject(reason) },
+                    timer,
+                })
+                options.signal?.addEventListener('abort', onAbort, { once: true })
+                this.sendJson({ type: 'mcp', session_id: this.sessionId, payload })
+                if (options.signal?.aborted) onAbort()
+            })
         }
 
-        const id = this.nextMcpId++
-        const payload = {
-            jsonrpc: '2.0',
-            id,
-            method: 'tools/call',
-            params: { name, arguments: args },
+        if (waitForResponse && this.isMediaRobotTool(name)) {
+            let release!: () => void
+            const previous = this.mediaToolChain
+            this.mediaToolChain = new Promise<void>((resolve) => { release = resolve })
+            try {
+                await new Promise<void>((resolve, reject) => {
+                    const onAbort = () => reject(new Error(`StackChan robot tool cancelled: ${name}`))
+                    if (options.signal?.aborted) { onAbort(); return }
+                    options.signal?.addEventListener('abort', onAbort, { once: true })
+                    previous.finally(() => {
+                        options.signal?.removeEventListener('abort', onAbort)
+                        resolve()
+                    })
+                })
+                return await runCall()
+            } finally {
+                release()
+            }
         }
 
-        if (!options.waitForResponse) {
-            this.sendJson({ type: 'mcp', session_id: this.sessionId, payload })
-            return undefined
-        }
-
-        return await new Promise<unknown>((resolve, reject) => {
-            const timer = setTimeout(() => {
-                this.pendingMcp.delete(id)
-                reject(new Error(`StackChan robot tool timed out: ${name}`))
-            }, MCP_REQUEST_TIMEOUT_MS)
-            this.pendingMcp.set(id, { resolve, reject, timer })
-            this.sendJson({ type: 'mcp', session_id: this.sessionId, payload })
-        })
+        return await runCall()
     }
 
     private setAutoLedState(state: AutoLedState): void {

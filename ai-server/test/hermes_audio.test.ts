@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import { createServer, type Server } from 'node:http'
 import test from 'node:test'
-import { synthesizeWithHermes } from '../src/hermes_audio.js'
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { synthesizeWithHermes, transcribeWithHermes } from '../src/hermes_audio.js'
 
 function minimalWav(): Buffer {
     const wav = Buffer.alloc(44)
@@ -75,5 +78,42 @@ test('synthesizeWithHermes rejects a non-WAV local TTS response', async () => {
         if (previousUrl === undefined) delete process.env.STACKCHAN_LOCAL_TTS_URL
         else process.env.STACKCHAN_LOCAL_TTS_URL = previousUrl
         await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+})
+
+
+test('Python STT prefers the v1 module, falls back only for absent module paths', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'stackchan-stt-fixture-'))
+    const env = {
+        HERMES_CONNECT_MODE: 'stdio', HERMES_ROOT: root,
+        HERMES_PYTHON: 'python3', HERMES_STT_URL: '', PYTHONPATH: '',
+        PYTHONDONTWRITEBYTECODE: '1',
+    }
+    const previous = Object.entries(env).map(([key]) => [key, process.env[key]] as const)
+    Object.assign(process.env, env)
+    const packageFile = async (relative: string, contents: string) => {
+        const file = path.join(root, relative)
+        await mkdir(path.dirname(file), { recursive: true })
+        await writeFile(file, contents)
+    }
+    try {
+        await packageFile('tools/__init__.py', '')
+        await packageFile('tools/transcription_tools.py', 'def transcribe_audio(path): return {"success": True, "transcript": "legacy"}')
+        await packageFile('speech/__init__.py', '')
+        await packageFile('speech/transcription/__init__.py', '')
+        await packageFile('speech/transcription/transcriber.py', 'def transcribe_audio(path): return {"success": True, "transcript": "modern"}')
+        assert.equal(await transcribeWithHermes(minimalWav()), 'modern')
+        await packageFile('speech/transcription/transcriber.py', 'import stackchan_nonexistent_dependency_for_test')
+        await assert.rejects(() => transcribeWithHermes(minimalWav()), /Hermes audio helper exited with code/)
+        await rm(path.join(root, 'speech/transcription/transcriber.py'))
+        assert.equal(await transcribeWithHermes(minimalWav()), 'legacy')
+        await rm(path.join(root, 'speech/transcription'), { recursive: true })
+        assert.equal(await transcribeWithHermes(minimalWav()), 'legacy')
+    } finally {
+        for (const [key, value] of previous) {
+            if (value === undefined) delete process.env[key]
+            else process.env[key] = value
+        }
+        await rm(root, { recursive: true, force: true })
     }
 })

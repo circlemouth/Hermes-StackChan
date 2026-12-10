@@ -4,6 +4,10 @@ import path from 'path'
 import { existsSync } from 'fs'
 import WebSocket from 'ws'
 import { ChildrenHttpHermesClient } from './children_hermes'
+import { GatewayWsHermesClient } from './hermes_gateway'
+
+export { GatewayWsHermesClient } from './hermes_gateway'
+export type { GatewayAttachInfo, GatewayAttachProvider, GatewayWsClientConfig } from './hermes_gateway'
 
 type JsonRpcId = number
 type HermesEvent = {
@@ -20,8 +24,16 @@ type PendingRequest = {
 type EventListener = (event: HermesEvent) => void
 type CloseListener = (error: Error) => void
 
+export type HermesImageAttachment = {
+    data: string
+    mimeType: string
+    filename?: string
+}
+
 export type HermesPromptStreamEvent =
-    | { type: 'delta'; text: string }
+    | { type: 'delta'; text: string; turnId?: string; segment?: number; offset?: number }
+    | { type: 'interim'; turnId?: string; segment?: number; text?: string }
+    | { type: 'tool'; phase: 'start' | 'complete'; name?: string }
     | { type: 'complete'; text?: string }
 
 // deadline is an absolute Unix timestamp in milliseconds, shared with STT/TTS.
@@ -29,6 +41,15 @@ export type HermesPromptStreamEvent =
 export type HermesTurnOptions = {
     signal?: AbortSignal
     deadline?: number
+    attachments?: HermesImageAttachment[]
+}
+
+export type HermesClientOptions = {
+    source?: 'cli' | 'tool'
+    title?: string
+    hidden?: boolean
+    toolsets?: string[]
+    finite?: boolean
 }
 
 export type HermesTransport = {
@@ -410,7 +431,7 @@ export class RpcHermesClient {
         let text = ''
         for await (const event of this.streamPrompt(prompt, options)) {
             if (event.type === 'delta') text += event.text
-            else if (event.text !== undefined) text = event.text
+            else if (event.type === 'complete' && event.text !== undefined) text = event.text
         }
         return text
     }
@@ -691,14 +712,19 @@ export class DashboardWsHermesClient extends RpcHermesClient {
 }
 
 export class HermesClient {
-    private readonly client: RpcHermesClient | ChildrenHttpHermesClient
+    private readonly client: RpcHermesClient | ChildrenHttpHermesClient | GatewayWsHermesClient
 
-    constructor() {
+    constructor(options: HermesClientOptions = {}) {
         const mode = process.env.HERMES_CONNECT_MODE ?? 'stdio'
-        if (mode === 'children_http') this.client = new ChildrenHttpHermesClient()
+        if (mode === 'gateway_ws') this.client = new GatewayWsHermesClient(options)
+        else if (mode === 'children_http') this.client = new ChildrenHttpHermesClient()
         else if (mode === 'dashboard_ws') this.client = new DashboardWsHermesClient()
         else if (mode === 'stdio') this.client = new StdioHermesClient()
         else throw new Error('Invalid HERMES_CONNECT_MODE; refusing transport fallback')
+    }
+
+    supportsAttachments(): boolean {
+        return this.client instanceof GatewayWsHermesClient && this.client.supportsAttachments()
     }
 
     async submitPrompt(prompt: string, options: HermesTurnOptions = {}): Promise<string> {

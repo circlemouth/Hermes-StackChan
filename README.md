@@ -199,7 +199,9 @@ The default TTS remains `sanoTTS-jp`. With `Use Hermes TTS` selected in `childre
 
 ### 2. Configure `ai-server`
 
-In `dashboard_ws` and `stdio` modes, StackChan checks the outcome of `message.complete` before using its text as the final reply. Failed or interrupted turns do not send their terminal diagnostics to TTS. Older gateways that omit the status still work.
+For Hermes Agent v1.0.0+, `HERMES_CONNECT_MODE=gateway_ws` is recommended. It obtains short-lived single-use connection tickets via `hermes gateway attach --json`, negotiates the canonical `hermes-gateway-v1` WebSocket and `runtime.describe` explicit attachment contract, preserves the session across turns/interrupts/reconnects (`session.resume`), and supports automatic camera capture (`STACKCHAN_AUTO_VISION_CAPTURE=true`) with direct image attachment (`image.attach_bytes`) alongside LLM-initiated `stackchan_take_photo` MCP tool calls.
+
+In `gateway_ws`, `dashboard_ws`, and `stdio` modes, StackChan checks the outcome of `message.complete` before using its text as the final reply. Failed or interrupted turns do not send their terminal diagnostics to TTS. Older gateways that omit the status still work.
 
 Create `ai-server/.env`:
 
@@ -209,8 +211,18 @@ STACKCHAN_CONTROL_PORT=8766
 STACKCHAN_CONTROL_HOST=127.0.0.1
 STACKCHAN_LOCAL_ONLY=true
 
-HERMES_CONNECT_MODE=dashboard_ws
-HERMES_DASHBOARD_URL=http://127.0.0.1:9119
+HERMES_CONNECT_MODE=gateway_ws
+# HERMES_CLI_PATH=hermes
+# HERMES_GATEWAY_PROFILE=
+HERMES_GATEWAY_VOICE_TURN=false
+STACKCHAN_AUTO_VISION_CAPTURE=true
+STACKCHAN_AUTO_VISION_QUALITY=75
+STACKCHAN_MEDIA_MCP_TIMEOUT_MS=15000
+STACKCHAN_MCP_TIMEOUT_MS=10000
+STACKCHAN_BRIDGE_HTTP_TIMEOUT_MS=25000
+# Alternative legacy/dashboard modes:
+# HERMES_CONNECT_MODE=dashboard_ws
+# HERMES_DASHBOARD_URL=http://127.0.0.1:9119
 STACKCHAN_HERMES_WARMUP_ENABLED=false
 STACKCHAN_HERMES_WARMUP_TIMEOUT_MS=20000
 # Diagnostic only: block conversation ingress, keep robot control usable.
@@ -243,9 +255,9 @@ STACKCHAN_BARGE_IN_RMS_THRESHOLD=0.75
 STACKCHAN_BARGE_IN_START_SPEECH_MS=360
 STACKCHAN_BARGE_IN_MIN_SPEECH_MS=420
 STACKCHAN_BARGE_IN_IGNORE_TTS_START_MS=1800
-STACKCHAN_MAX_SPEECH_CHARS=28
-STACKCHAN_TTS_SEGMENT_MAX_CHARS=28
-STACKCHAN_TTS_MAX_SEGMENTS=1
+STACKCHAN_MAX_SPEECH_CHARS=120
+STACKCHAN_TTS_SEGMENT_MAX_CHARS=48
+STACKCHAN_TTS_MAX_SEGMENTS=4
 STACKCHAN_TTS_PREROLL_MS=600
 STACKCHAN_TTS_OUTPUT_GAIN=0.65
 STACKCHAN_OPUS_PCM_INPUT=buffer
@@ -253,8 +265,8 @@ STACKCHAN_MAX_DURATION_STT_RMS_THRESHOLD=0.006
 STACKCHAN_FAST_ACK_ENABLED=true
 STACKCHAN_FAST_ACK_TEXT=はい。
 STACKCHAN_FAST_ACK_TEXTS=はい。|うん。|了解。|なるほど。|わかった。|OK。
-STACKCHAN_STOP_LLM_AFTER_MAX_SPOKEN_SEGMENTS=true
-STACKCHAN_REPLY_PROMPT_PREFIX=音声会話です。原則1文・14文字以内で短く自然に返して。長さ指定が聞こえても、長く話し続けず必要なら「もう一度。」だけ返して。冗長にしない。
+STACKCHAN_STOP_LLM_AFTER_MAX_SPOKEN_SEGMENTS=false
+STACKCHAN_REPLY_PROMPT_PREFIX=音声会話です。短く自然に答えてください。必要に応じて数文で説明してください。
 STACKCHAN_AUTO_LED_ENABLED=true
 STACKCHAN_AUTO_LED_MANUAL_HOLD_MS=8000
 ```

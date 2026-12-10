@@ -2,6 +2,7 @@ import crypto from 'crypto'
 import fs from 'fs'
 import http from 'http'
 import path from 'path'
+import { fileURLToPath } from 'node:url'
 
 type MediaEntry = {
     filePath: string
@@ -10,7 +11,11 @@ type MediaEntry = {
 }
 
 const MEDIA_TTL_MS = Number(process.env.STACKCHAN_MEDIA_TTL_MS ?? 10 * 60 * 1000)
-const MAX_MEDIA_FILE_BYTES = Number(process.env.STACKCHAN_MEDIA_MAX_BYTES ?? 5 * 1024 * 1024)
+const FIRMWARE_MEDIA_MAX_BYTES = 2 * 1024 * 1024
+const configuredMaxBytes = Number(process.env.STACKCHAN_MEDIA_MAX_BYTES ?? FIRMWARE_MEDIA_MAX_BYTES)
+const MAX_MEDIA_FILE_BYTES = Number.isFinite(configuredMaxBytes) && configuredMaxBytes > 0
+    ? Math.min(FIRMWARE_MEDIA_MAX_BYTES, Math.max(1, Math.floor(configuredMaxBytes)))
+    : FIRMWARE_MEDIA_MAX_BYTES
 const mediaEntries = new Map<string, MediaEntry>()
 let observedBaseUrl: string | null = null
 
@@ -39,9 +44,11 @@ function isHttpUrl(source: string): boolean {
 }
 
 function filePathFromSource(source: string): string | null {
-    if (source.startsWith('file://')) {
+    if (/^file:\/\//i.test(source)) {
         try {
-            return new URL(source).pathname
+            const url = new URL(source)
+            if (url.hostname && url.hostname !== 'localhost') return null
+            return fileURLToPath(url)
         } catch {
             return null
         }
@@ -58,12 +65,17 @@ export function registerMediaFile(filePath: string): string {
     const resolved = path.resolve(filePath)
     const mimeType = mimeTypeForFile(resolved)
     if (!mimeType) {
-        throw new Error(`Unsupported image type for StackChan display: ${resolved}`)
+        throw new Error('Unsupported image type for StackChan display')
     }
-    const stats = fs.statSync(resolved)
-    if (!stats.isFile()) throw new Error(`Media path is not a file: ${resolved}`)
+    let stats: fs.Stats
+    try {
+        stats = fs.statSync(resolved)
+    } catch {
+        throw new Error('Media file is unavailable')
+    }
+    if (!stats.isFile()) throw new Error('Media path is not a file')
     if (stats.size > MAX_MEDIA_FILE_BYTES) {
-        throw new Error(`Media file is too large for StackChan display: ${resolved}`)
+        throw new Error('Media file is too large for StackChan display')
     }
 
     const id = crypto.randomUUID()

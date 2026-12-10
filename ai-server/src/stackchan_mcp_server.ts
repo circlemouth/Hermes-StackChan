@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto'
 import { createInterface } from 'readline'
+import { parseFirmwareImageBlock } from './firmware_image.js'
 import { HermesClient } from './hermes.js'
 
 type JsonRpcRequest = {
@@ -124,7 +125,7 @@ export const tools: ToolDefinition[] = [
         description: [
             'Capture one still photo from StackChan camera and return it as an MCP image content block.',
             'Use this when the user asks you to look, see, inspect, identify something, read visible text, or asks "what is this?".',
-            'If the MCP client returns a MEDIA: path after this tool result, pass that path to vision_analyze for visual reasoning.',
+            'In Hermes v1.0.0, vision-capable models may receive the image directly; if only a MEDIA:<path> text line is returned, strip the MEDIA: prefix and pass the local file path to vision_analyze.',
             'Do not use this for video streaming or continuous monitoring.',
         ].join(' '),
         inputSchema: {
@@ -161,6 +162,7 @@ export const tools: ToolDefinition[] = [
         description: [
             'Capture the current StackChan screen and return it as an MCP image content block.',
             'Use this when you need to inspect what is currently visible on the physical device display.',
+            'In Hermes v1.0.0, vision-capable models may receive the image directly; if only a MEDIA:<path> text line is returned, strip the MEDIA: prefix and pass the local file path to vision_analyze.',
         ].join(' '),
         inputSchema: {
             type: 'object',
@@ -274,8 +276,38 @@ function respondError(id: JsonRpcRequest['id'], code: number, message: string): 
     process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } })}\n`)
 }
 
+const DEFAULT_BRIDGE_HTTP_TIMEOUT_MS = 25_000
+const DEFAULT_MAX_CONCURRENT_SUBAGENTS = 2
+let activeSubagentTasks = 0
+
+function bridgeHttpTimeoutMs(): number {
+    const raw = Number(process.env.STACKCHAN_BRIDGE_HTTP_TIMEOUT_MS ?? DEFAULT_BRIDGE_HTTP_TIMEOUT_MS)
+    return Number.isFinite(raw) && raw >= 1000 && raw <= 120_000 ? Math.floor(raw) : DEFAULT_BRIDGE_HTTP_TIMEOUT_MS
+}
+
+function maxConcurrentSubagents(): number {
+    const raw = Number(process.env.STACKCHAN_SUBAGENT_MAX_CONCURRENT ?? DEFAULT_MAX_CONCURRENT_SUBAGENTS)
+    return Number.isSafeInteger(raw) && raw >= 1 && raw <= 16 ? raw : DEFAULT_MAX_CONCURRENT_SUBAGENTS
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+    const controller = new AbortController()
+    const timeoutMs = bridgeHttpTimeoutMs()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    try {
+        return await fetch(url, { ...init, signal: controller.signal })
+    } catch (error) {
+        if (controller.signal.aborted) {
+            throw new Error(`StackChan bridge HTTP request timed out after ${timeoutMs}ms`)
+        }
+        throw error
+    } finally {
+        clearTimeout(timer)
+    }
+}
+
 async function callBridge(name: string, args: Record<string, unknown>): Promise<unknown> {
-    const res = await fetch(`${controlUrl()}/tools/call`, {
+    const res = await fetchWithTimeout(`${controlUrl()}/tools/call`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ name, args }),
@@ -319,7 +351,7 @@ export function buildSubagentFollowupPrompt(query: string, answer: string): stri
 
 
 async function postFollowup(prompt: string): Promise<void> {
-    const res = await fetch(`${controlUrl()}/internal/followup`, {
+    const res = await fetchWithTimeout(`${controlUrl()}/internal/followup`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ prompt }),
@@ -332,7 +364,12 @@ async function postFollowup(prompt: string): Promise<void> {
 }
 
 async function runHermesSubagentTask(taskId: string, query: string, guidance: string): Promise<void> {
-    const client = new HermesClient()
+    const client = new HermesClient({
+        source: 'tool',
+        title: 'StackChan Sub-Agent',
+        hidden: true,
+        finite: true,
+    })
     try {
         const answer = await client.submitPrompt(buildSubagentPrompt(query, guidance))
         await postFollowup(buildSubagentFollowupPrompt(query, answer))
@@ -345,6 +382,7 @@ async function runHermesSubagentTask(taskId: string, query: string, guidance: st
             console.error(`[stackchan_mcp] subagent follow-up failed task=${taskId}:`, followupError)
         })
     } finally {
+        activeSubagentTasks = Math.max(0, activeSubagentTasks - 1)
         await client.dispose().catch(() => undefined)
     }
 }
@@ -352,26 +390,19 @@ async function runHermesSubagentTask(taskId: string, query: string, guidance: st
 export function startHermesSubagentTask(args: Record<string, unknown>): { taskId: string; message: string } {
     const query = readStringArg(args, 'query', 12000)
     if (!query) throw new Error(`${HERMES_SUBAGENT_TOOL_NAME} requires query`)
+    const limit = maxConcurrentSubagents()
+    if (activeSubagentTasks >= limit) {
+        throw new Error(`Too many active Hermes sub-agent tasks (limit=${limit})`)
+    }
     const guidance = readStringArg(args, 'guidance', 2000)
     const taskId = randomUUID()
+    activeSubagentTasks += 1
     void runHermesSubagentTask(taskId, query, guidance).catch((error) => {
         console.error(`[stackchan_mcp] subagent task failed task=${taskId}:`, error)
     })
     return {
         taskId,
         message: `Hermes sub-agent task ${taskId} accepted. Give the user a short acknowledgement now; the result will be reported later.`,
-    }
-}
-
-function parseFirmwareImage(value: unknown): Record<string, unknown> | null {
-    const image = typeof value === 'string' ? JSON.parse(value) as unknown : value
-    if (!isRecord(image)) return null
-    if (image['type'] !== 'image') return null
-    if (typeof image['mimeType'] !== 'string' || typeof image['data'] !== 'string') return null
-    return {
-        type: 'image',
-        mimeType: image['mimeType'],
-        data: image['data'],
     }
 }
 
@@ -393,12 +424,8 @@ export function normalizeBridgeResultToMcpContent(result: unknown): Array<Record
                 continue
             }
             if ('image' in item) {
-                try {
-                    const parsed = parseFirmwareImage(item['image'])
-                    if (parsed) content.push(parsed)
-                } catch {
-                    // Fall through to text fallback below if no usable image block was found.
-                }
+                const parsed = parseFirmwareImageBlock(item['image'])
+                if (parsed) content.push(parsed)
             }
         }
     }

@@ -263,7 +263,12 @@ export async function transcribeWithHermes(wav: Buffer, options: AudioOperationO
             await writeFile(inputPath, wav, { signal: operation.signal })
             const script = [
                 'import json, sys',
-                'from tools.transcription_tools import transcribe_audio',
+                'try:',
+                '    from speech.transcription.transcriber import transcribe_audio',
+                'except ModuleNotFoundError as exc:',
+                '    if exc.name not in ("speech", "speech.transcription", "speech.transcription.transcriber"):',
+                '        raise',
+                '    from tools.transcription_tools import transcribe_audio',
                 'print(json.dumps(transcribe_audio(sys.argv[1]), ensure_ascii=False))',
             ].join('\n')
             const { stdout } = await run(pythonCommand(), ['-c', script, inputPath], {
