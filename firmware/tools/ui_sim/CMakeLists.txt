@@ -62,6 +62,7 @@ set(STACKCHAN_AVATAR_SOURCES
     "${FIRMWARE_MAIN}/stackchan/stackchan.cpp"
     "${FIRMWARE_MAIN}/stackchan/addons/neon_light/neon_light.cpp"
     "${FIRMWARE_MAIN}/stackchan/motion/motion.cpp"
+    "${FIRMWARE_MAIN}/stackchan/motion/motion_math.cpp"
     "${FIRMWARE_MAIN}/stackchan/motion/servo.cpp"
     "${FIRMWARE_MAIN}/stackchan/avatar/skins/default/default.cpp"
     "${FIRMWARE_MAIN}/stackchan/avatar/skins/default/eyes.cpp"
